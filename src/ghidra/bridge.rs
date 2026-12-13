@@ -325,6 +325,15 @@ pub fn import_oneshot(
     binary_path: &Path,
     ghidra_install_dir: &Path,
 ) -> Result<String> {
+    import_with_profile(project_path, binary_path, ghidra_install_dir, None)
+}
+
+pub fn import_with_profile(
+    project_path: &Path,
+    binary_path: &Path,
+    ghidra_install_dir: &Path,
+    raw: Option<(&str, u64, Option<u64>)>,
+) -> Result<String> {
     info!("Importing binary into new project (one-shot)...");
 
     let headless_script = find_headless_script(ghidra_install_dir)?;
@@ -347,8 +356,28 @@ pub fn import_oneshot(
         .arg(&ghidra_project_name)
         .arg("-import")
         .arg(binary_path)
-        .arg("-noanalysis")
-        .arg("-overwrite");
+        .arg("-noanalysis");
+    let script_dir;
+    if let Some((language, base, entry)) = raw {
+        script_dir = tempfile::Builder::new().prefix("ghidra-raw-").tempdir()?;
+        std::fs::write(
+            script_dir.path().join("PrepareRaw.java"),
+            include_str!("scripts/PrepareRaw.java"),
+        )?;
+        cmd.args(["-loader", "BinaryLoader", "-loader-baseAddr"])
+            .arg(format!("0x{base:x}"))
+            .args(["-processor", language, "-scriptPath"])
+            .arg(script_dir.path())
+            .args(["-postScript", "PrepareRaw.java"])
+            .arg(format!("{base:x}"))
+            .arg(binary_path.metadata()?.len().to_string())
+            .arg(language);
+        if let Some(offset) = entry {
+            cmd.arg(offset.to_string());
+        }
+    } else {
+        cmd.arg("-overwrite");
+    }
 
     apply_java_home(&mut cmd, ghidra_install_dir);
 
@@ -378,16 +407,21 @@ pub fn import_oneshot(
     // Drain stdout/stderr on threads so the pipes never fill (which would stall
     // the JVM), logging each line and watching for the success/failure markers.
     let stdout = child.stdout.take().expect("stdout should be piped");
+    let needs_profile = raw.is_some();
     let stdout_handle = std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         let mut saw_success = false;
+        let mut verified = !needs_profile;
         for line in reader.lines().map_while(Result::ok) {
             info!("[Ghidra import stdout] {}", line);
+            if line.contains("PrepareRaw.java> GHIDRA_CLI_RAW_VERIFIED") {
+                verified = true;
+            }
             if line.contains("Import succeeded") || line.contains("REPORT: Save succeeded") {
                 saw_success = true;
             }
         }
-        saw_success
+        saw_success && verified
     });
     let stderr = child.stderr.take().expect("stderr should be piped");
     let stderr_handle = std::thread::spawn(move || {

@@ -139,7 +139,7 @@ public class GhidraCliBridge extends GhidraScript {
         "graph_calls", "graph_callers", "graph_callees", "graph_export",
         "diff_programs", "diff_functions", "patch_export",
         "disasm", "stats", "script_list", "script_java", "script_python",
-        "batch", "read_memory"));
+        "batch", "read_memory", "read_result", "data_at"));
 
     /**
      * Read commands that can run for a long time. At most heavyReadLimit of
@@ -169,13 +169,13 @@ public class GhidraCliBridge extends GhidraScript {
         "tag_list", "tag_get", "tag_create", "tag_delete", "tag_rename",
         "tag_set_comment", "tag_add", "tag_remove",
         "function_set_signature", "function_set_return_type",
-        "function_set_calling_convention", "set_var_type",
+        "function_set_calling_convention", "set_var_type", "rename_var",
         "comment_list", "comment_get", "comment_set", "comment_delete",
         "graph_calls", "graph_callers", "graph_callees", "graph_export",
         "diff_programs", "diff_functions",
         "patch_bytes", "patch_nop", "patch_export",
         "disasm", "stats", "script_run", "script_java", "script_python",
-        "script_list", "batch", "read_memory"));
+        "script_list", "batch", "read_memory", "read_result", "data_at"));
 
     private final ReentrantReadWriteLock programLock = new ReentrantReadWriteLock(true);
     private final Object readLaneLock = new Object();
@@ -742,7 +742,7 @@ public class GhidraCliBridge extends GhidraScript {
         try {
             if (job.expectProgram != null && !job.expectProgram.isEmpty()
                     && (currentProgram == null
-                        || !job.expectProgram.equals(currentProgram.getName()))) {
+                        || !matchesCurrentProgram(job.expectProgram))) {
                 JsonObject mismatch = errorResult(
                     "Program mismatch: the request expects '" + job.expectProgram
                     + "' but the bridge's current program is "
@@ -1243,7 +1243,10 @@ public class GhidraCliBridge extends GhidraScript {
             case "function_set_signature": return handleFunctionSetSignature(args);
             case "function_set_return_type": return handleFunctionSetReturnType(args);
             case "function_set_calling_convention": return handleFunctionSetCallingConvention(args);
-            case "set_var_type":    return handleSetVarType(args);
+            case "set_var_type":    return handleVariableEdit(args, false);
+            case "rename_var":      return handleVariableEdit(args, true);
+            case "read_result":     return handleReadResult(args);
+            case "data_at":         return handleDataAt(args);
             // Comment commands
             case "comment_list":    return handleCommentList(args);
             case "comment_get":     return handleCommentGet(args);
@@ -1917,6 +1920,111 @@ public class GhidraCliBridge extends GhidraScript {
         }
     }
 
+    private void addProgramIdentity(JsonObject out) {
+        out.addProperty("program_path", currentProgram.getDomainFile().getPathname());
+        out.addProperty("binary_sha256", currentProgram.getExecutableSHA256());
+        out.addProperty("revision", currentProgram.getModificationNumber());
+    }
+
+    private JsonObject handleDataAt(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String target = getArgString(args, "address");
+        Address addr = target == null ? null : resolveAddress(target);
+        if (addr == null || !currentProgram.getMemory().contains(addr))
+            return errorResult("Unmapped address");
+        JsonObject out = new JsonObject();
+        addProgramIdentity(out);
+        out.addProperty("address", addr.toString());
+        Data data = currentProgram.getListing().getDefinedDataContaining(addr);
+        out.addProperty("defined", data != null);
+        if (data != null) {
+            out.addProperty("start", data.getMinAddress().toString());
+            out.addProperty("offset", addr.subtract(data.getMinAddress()));
+            out.addProperty("length", data.getLength());
+            out.addProperty("type", data.getDataType().getPathName());
+            out.addProperty("label", data.getLabel());
+        }
+        return out;
+    }
+
+    // Only explicit paged reads allocate a snapshot. Never retain a closed Program.
+    private static final int MAX_SNAPSHOT = 16 * 1024 * 1024;
+    private static final int MAX_CACHE = 32 * 1024 * 1024;
+    private final java.util.LinkedHashMap<String, CodeSnapshot> pages =
+        new java.util.LinkedHashMap<>(16, 0.75f, true);
+    private int pageBytes;
+
+    private static final class CodeSnapshot {
+        final java.lang.ref.WeakReference<Program> program;
+        final long revision;
+        final String address, digest;
+        final byte[] bytes;
+
+        CodeSnapshot(Program p, String address, byte[] bytes) {
+            program = new java.lang.ref.WeakReference<>(p);
+            revision = p.getModificationNumber();
+            this.address = address;
+            this.bytes = bytes;
+            try {
+                digest = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    private JsonObject firstPage(JsonObject result, String code, int size) {
+        if (size < 4 || size > 1048576) return errorResult("Invalid page_bytes");
+        if (code.length() > MAX_SNAPSHOT) return errorResult("Paged result exceeds 16 MiB");
+        byte[] bytes = code.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (bytes.length > MAX_SNAPSHOT) return errorResult("Paged result exceeds 16 MiB");
+        String id = java.util.UUID.randomUUID().toString();
+        CodeSnapshot page = new CodeSnapshot(currentProgram, result.get("address").getAsString(), bytes);
+        synchronized (pages) {
+            while (pages.size() >= 64 || pageBytes + bytes.length > MAX_CACHE) {
+                Iterator<CodeSnapshot> it = pages.values().iterator();
+                pageBytes -= it.next().bytes.length;
+                it.remove();
+            }
+            pages.put(id, page);
+            pageBytes += bytes.length;
+        }
+        return codePage(result, page, id, 0, size);
+    }
+
+    private JsonObject handleReadResult(JsonObject args) {
+        String id = getArgString(args, "result_id");
+        CodeSnapshot page;
+        synchronized (pages) {
+            page = pages.get(id);
+        }
+        if (page == null || currentProgram == null || page.program.get() != currentProgram ||
+                page.revision != currentProgram.getModificationNumber()) {
+            return errorResult("Unknown or stale result; repeat decompile");
+        }
+        return codePage(new JsonObject(), page, id, getArgInt(args, "start", -1),
+            getArgInt(args, "page_bytes", 4096));
+    }
+
+    private JsonObject codePage(JsonObject out, CodeSnapshot page, String id, int start, int size) {
+        byte[] b = page.bytes;
+        if (size < 4 || size > 1048576 || start < 0 || start > b.length ||
+                (start < b.length && (b[start] & 0xc0) == 0x80))
+            return errorResult("Invalid page size or UTF-8 byte offset");
+        int end = Math.min(b.length, start + size);
+        while (end < b.length && (b[end] & 0xc0) == 0x80) end--;
+        addProgramIdentity(out);
+        out.addProperty("address", page.address);
+        out.addProperty("code_sha256", page.digest);
+        out.addProperty("result_id", id);
+        out.addProperty("total_bytes", b.length);
+        out.addProperty("start", start);
+        out.addProperty("has_more", end < b.length);
+        if (end < b.length) out.addProperty("next_offset", end);
+        out.addProperty("code", new String(b, start, end - start, java.nio.charset.StandardCharsets.UTF_8));
+        return out;
+    }
+
     private JsonObject handleProgramInfo() {
         if (currentProgram == null) {
             return errorResult("No program loaded");
@@ -1924,6 +2032,7 @@ public class GhidraCliBridge extends GhidraScript {
 
         JsonObject result = new JsonObject();
         result.addProperty("name", currentProgram.getName());
+        addProgramIdentity(result);
         result.addProperty("executable_path", currentProgram.getExecutablePath());
         result.addProperty("executable_format", currentProgram.getExecutableFormat());
         String compiler = currentProgram.getCompiler();
@@ -2319,7 +2428,8 @@ public class GhidraCliBridge extends GhidraScript {
                 } else {
                     result.add("signature", JsonNull.INSTANCE);
                 }
-                result.addProperty("code", code);
+                int size = getArgInt(args, "page_bytes", 0);
+                if (size == 0) result.addProperty("code", code);
 
                 boolean withVars = getArgBool(args, "with_vars", false);
                 boolean withParams = getArgBool(args, "with_params", false);
@@ -2365,7 +2475,7 @@ public class GhidraCliBridge extends GhidraScript {
                     }
                 }
 
-                return result;
+                return size == 0 ? result : firstPage(result, code, size);
             } else {
                 String detail = results.getErrorMessage();
                 if (detail == null || detail.trim().isEmpty()) {
@@ -2939,6 +3049,11 @@ public class GhidraCliBridge extends GhidraScript {
         }
     }
 
+    private boolean matchesCurrentProgram(String name) {
+        if (name.indexOf('/') < 0) return name.equals(currentProgram.getName());
+        return currentProgram.getDomainFile().getPathname().equals(name.startsWith("/") ? name : "/" + name);
+    }
+
     private JsonObject handleOpenProgram(JsonObject args) {
         String programName = getArgString(args, "program");
         if (programName == null || programName.isEmpty()) {
@@ -2946,7 +3061,7 @@ public class GhidraCliBridge extends GhidraScript {
         }
 
         // Already the current program? No-op.
-        if (currentProgram != null && currentProgram.getName().equals(programName)) {
+        if (currentProgram != null && matchesCurrentProgram(programName)) {
             JsonObject result = new JsonObject();
             result.addProperty("status", "success");
             result.addProperty("program", programName);
@@ -3973,7 +4088,15 @@ public class GhidraCliBridge extends GhidraScript {
             DataTypeManager dtm = currentProgram.getDataTypeManager();
             int txId = currentProgram.startTransaction("Delete type");
             try {
-                boolean removed = dtm.remove(dataType, jobMonitor());
+                // Ghidra 12.2 removed the monitor argument from single-type removal.
+                boolean removed;
+                try {
+                    removed = (Boolean) DataTypeManager.class.getMethod("remove", DataType.class)
+                        .invoke(dtm, dataType);
+                } catch (NoSuchMethodException older) {
+                    removed = (Boolean) DataTypeManager.class.getMethod("remove", DataType.class, TaskMonitor.class)
+                        .invoke(dtm, dataType, jobMonitor());
+                }
                 currentProgram.endTransaction(txId, true);
                 if (!removed) {
                     return errorResult("Failed to remove type: " + typeName + " (may be in use or built-in)");
@@ -4690,21 +4813,24 @@ public class GhidraCliBridge extends GhidraScript {
         }
     }
 
-    private JsonObject handleSetVarType(JsonObject args) {
+    private JsonObject handleVariableEdit(JsonObject args, boolean rename) {
         if (currentProgram == null) return errorResult("No program loaded");
         String funcTarget = getArgString(args, "function");
         String varName = getArgString(args, "var_name");
         String typeName = getArgString(args, "type_name");
         if (funcTarget == null || funcTarget.isEmpty()) return errorResult("Function target required");
         if (varName == null || varName.isEmpty()) return errorResult("Variable name required (--var)");
-        if (typeName == null || typeName.isEmpty()) return errorResult("Type name required (--type)");
+        String newName = getArgString(args, "new_name");
+        if (rename && (newName == null || newName.trim().isEmpty()))
+            return errorResult("New variable name required");
+        if (!rename && (typeName == null || typeName.isEmpty())) return errorResult("Type name required (--type)");
 
         try {
             Function func = findFunctionByNameOrAddress(funcTarget);
             if (func == null) return errorResult(buildFunctionTargetHint(funcTarget));
 
-            DataType newType = resolveDataType(typeName);
-            if (newType == null) return errorResult("Type not found: " + typeName);
+            DataType newType = rename ? null : resolveDataType(typeName);
+            if (!rename && newType == null) return errorResult("Type not found: " + typeName);
 
             DecompInterface decompiler = newDecompiler(DEFAULT_DECOMPILE_MAX_PAYLOAD_MB);
             try {
@@ -4723,18 +4849,22 @@ public class GhidraCliBridge extends GhidraScript {
                 Iterator<ghidra.program.model.pcode.HighSymbol> symIter = lsm.getSymbols();
                 while (symIter.hasNext()) {
                     ghidra.program.model.pcode.HighSymbol sym = symIter.next();
+                    if (rename && newName.equals(sym.getName()))
+                        return errorResult("Name already in use: " + newName);
                     if (sym.getName().equals(varName)) {
+                        if (rename && (sym.isParameter() || sym.isGlobal() || targetSym != null))
+                            return errorResult("Expected one unique local variable");
                         targetSym = sym;
-                        break;
+                        if (!rename) break;
                     }
                 }
 
                 if (targetSym == null)
                     return errorResult("Variable not found: " + varName + " in function " + func.getName());
 
-                int txId = currentProgram.startTransaction("Set variable type");
+                int txId = currentProgram.startTransaction(rename ? "Rename local variable" : "Set variable type");
                 try {
-                    HighFunctionDBUtil.updateDBVariable(targetSym, targetSym.getName(), newType, SourceType.USER_DEFINED);
+                    HighFunctionDBUtil.updateDBVariable(targetSym, rename ? newName : targetSym.getName(), newType, SourceType.USER_DEFINED);
                     currentProgram.endTransaction(txId, true);
                 } catch (Exception e) {
                     currentProgram.endTransaction(txId, false);
@@ -4745,14 +4875,16 @@ public class GhidraCliBridge extends GhidraScript {
                 result.addProperty("status", "updated");
                 result.addProperty("function", func.getName());
                 result.addProperty("variable", varName);
-                result.addProperty("new_type", newType.getName());
+                addProgramIdentity(result);
+                if (rename) result.addProperty("new_name", newName);
+                else result.addProperty("new_type", newType.getName());
                 result.addProperty("address", func.getEntryPoint().toString());
                 return result;
             } finally {
                 decompiler.dispose();
             }
         } catch (Exception e) {
-            return errorResult("Failed to set variable type: " + e.getMessage());
+            return errorResult("Failed to edit variable: " + e.getMessage());
         }
     }
 

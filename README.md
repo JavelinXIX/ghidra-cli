@@ -46,7 +46,7 @@ cargo install --path .
 ### Requirements
 
 - **Ghidra 11+** - Download from [ghidra-sre.org](https://ghidra-sre.org), or run `ghidra setup` to fetch it
-- **A full JDK** - not a JRE. Ghidra compiles the bridge script at runtime, so it needs `javac` and the `jdk.compiler` module. Ghidra 12.x wants JDK 21; older releases accept JDK 17. `ghidra doctor` finds a suitable JDK and compiles the bridge as a health check.
+- **A full JDK** - not a JRE. Ghidra compiles the bridge script at runtime, so it needs `javac` and the `jdk.compiler` module. Ghidra 12.2 requires JDK 25. Check application.java.min in Ghidra/application.properties for your release. `ghidra doctor` finds a suitable JDK and compiles the bridge as a health check.
 - **Rust 1.70+** - For building from source
 
 Point the CLI at your Ghidra install (skip this if you used `ghidra setup`):
@@ -107,6 +107,56 @@ ghidra --project P --program bin function list   # --project/--program are globa
 Ghidra 12.1+ rejects project directories that contain a dot-prefixed component
 (such as `~/.cache`), so on Linux the default falls back to
 `~/ghidra-cli-projects`. Use `--projects-dir` to put projects wherever you like.
+
+## Working with one function at a time
+
+Build this fork with `cargo build --locked` and use `target/debug/ghidra`.
+Stop any old project bridge with `ghidra stop` before upgrading. Keep the same
+project and program selected for every step.
+
+```bash
+ghidra --json summary
+ghidra --json decompile sum --with-vars --page-bytes 4096
+# When has_more is true, use result_id and next_offset from the previous row.
+ghidra --json read-result "$id" --start "$offset" --page-bytes 4096
+ghidra --json data-at 0x402010
+ghidra --json function rename-var sum --var local_c --name runningSum
+ghidra --json decompile sum --with-vars
+```
+
+- Both decompile commands support `--page-bytes` (4 through 1048576).
+  Only the C text is paged. Variables and parameters are returned on the first
+  call if requested. Concatenate `code` fields without separators and verify
+  the UTF-8 bytes against `code_sha256`. Use byte offsets, not character counts.
+- Ghidra still decompiles the whole function. Each requested snapshot lives in
+  bridge memory (16 MiB per result, 32 MiB total, at most 64 entries).
+  An edit, program switch, eviction or restart can invalidate a result.
+  On a stale ID, discard partial text and decompile again.
+- `summary`, paged results and `data-at` include the program path, original
+  executable SHA-256 when available and a session-local modification number.
+  The hash does not account for patches in the Ghidra database.
+- `data-at` reports the containing defined item's type, label, start, length
+  and byte offset. Code or undefined memory returns `defined: false`.
+  Unmapped addresses fail. `rename-var` requires an unambiguous local name
+  from the decompiler. Parameters and globals are excluded.
+
+### Flat files with a known layout
+
+Keep automatic format detection for PE, ELF and other structured files,
+even when the filename ends in `.bin`. For flat bytes, use a new project.
+
+```bash
+ghidra --project flat-example import sample.bin --raw-language x86:LE:32:default --base-address 0x400000 --entry-offset 0x10 --no-analyze
+ghidra --project flat-example --json summary
+```
+
+Both numbers are hexadecimal. The optional entry offset is relative to the
+file start and marks an external entry point. Check `min_address` for the load
+address. Ghidra's image base can remain zero. Omit `--no-analyze` to analyze.
+
+On Linux, run `python3 tests/neuro_smoke.py` after building with a full JDK,
+Ghidra and a C compiler installed. It creates temporary projects and checks
+the commands above using a small ELF and a flat file.
 
 ## Commands
 

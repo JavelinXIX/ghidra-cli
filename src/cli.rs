@@ -106,6 +106,12 @@ pub enum Commands {
     #[command(alias = "decomp", alias = "dec")]
     Decompile(DecompileArgs),
 
+    /// Read a UTF-8 page from a previous decompile in this bridge
+    ReadResult(ReadResultArgs),
+
+    /// Inspect the defined Ghidra data item containing an address
+    DataAt(DataAtArgs),
+
     /// Disassemble code
     #[command(alias = "disassemble", alias = "dis")]
     Disasm(DisasmArgs),
@@ -363,6 +369,8 @@ pub enum FunctionCommands {
     SetCallingConvention(SetCallingConventionArgs),
     /// Set variable type in a function
     SetVarType(SetVarTypeArgs),
+    /// Rename a decompiler local by exact name (not a parameter)
+    RenameVar(RenameVarArgs),
 }
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
@@ -436,6 +444,9 @@ pub struct FunctionDecompileArgs {
     /// Overrides GHIDRA_CLI_DECOMPILE_MAX_PAYLOAD_MB.
     #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u32).range(1..=2047))]
     pub max_payload_mb: Option<u32>,
+    /// Return a first page of C code and a bridge-local result ID (UTF-8 bytes)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(4..=1048576))]
+    pub page_bytes: Option<u32>,
     #[command(flatten)]
     pub options: QueryOptions,
 }
@@ -554,6 +565,39 @@ impl SetVarTypeArgs {
             .or(self.positional_target.as_deref())
             .expect("clap should ensure target is provided")
     }
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct RenameVarArgs {
+    /// Function name or entry address
+    pub function: String,
+    #[arg(long = "var")]
+    pub var_name: String,
+    #[arg(long = "name")]
+    pub new_name: String,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct ReadResultArgs {
+    pub result_id: String,
+    /// UTF-8 byte offset returned as next_offset
+    #[arg(long)]
+    pub start: u32,
+    #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(4..=1048576))]
+    pub page_bytes: u32,
+    #[command(flatten)]
+    pub options: QueryOptions,
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct DataAtArgs {
+    pub address: String,
+    #[command(flatten)]
+    pub options: QueryOptions,
 }
 
 #[derive(Subcommand, Clone, Serialize, Deserialize, Debug)]
@@ -1094,6 +1138,9 @@ pub struct DecompileArgs {
     /// Overrides GHIDRA_CLI_DECOMPILE_MAX_PAYLOAD_MB.
     #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u32).range(1..=2047))]
     pub max_payload_mb: Option<u32>,
+    /// Return a first page of C code and a bridge-local result ID (UTF-8 bytes)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(4..=1048576))]
+    pub page_bytes: Option<u32>,
     #[command(flatten)]
     pub options: QueryOptions,
 }
@@ -1301,8 +1348,25 @@ pub struct StatsArgs {
     pub options: QueryOptions,
 }
 
+fn parse_hex(s: &str) -> Result<u64, String> {
+    let digits = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(digits, 16).map_err(|_| "expected hexadecimal address or offset".into())
+}
+
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct ImportArgs {
+    /// Explicit Ghidra language ID for flat data in a new project (e.g. x86:LE:32:default)
+    #[arg(long, requires = "base_address")]
+    pub raw_language: Option<String>,
+    /// BinaryLoader base address in hex
+    #[arg(long, requires = "raw_language", value_parser = parse_hex)]
+    pub base_address: Option<u64>,
+    /// Optional hex offset from the raw file start to mark as an external entry
+    #[arg(long, requires = "raw_language", value_parser = parse_hex)]
+    pub entry_offset: Option<u64>,
     pub binary: String,
     #[arg(long)]
     pub program: Option<String>,
@@ -1434,5 +1498,42 @@ mod tests {
             }
             _ => panic!("expected function get command"),
         }
+    }
+
+    #[test]
+    fn page_bounds_and_raw_options() {
+        for args in [
+            vec!["decompile", "main", "--page-bytes", "3"],
+            vec![
+                "read-result",
+                "id",
+                "--start",
+                "0",
+                "--page-bytes",
+                "1048577",
+            ],
+            vec!["import", "file", "--raw-language", "x86:LE:32:default"],
+            vec!["import", "file", "--base-address", "0x1000"],
+            vec!["import", "file", "--entry-offset", "1"],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once("ghidra").chain(args)).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "ghidra",
+            "import",
+            "file",
+            "--raw-language",
+            "x86:LE:32:default",
+            "--base-address",
+            "0x400000",
+            "--entry-offset",
+            "10",
+        ])
+        .unwrap();
+        let Commands::Import(args) = cli.command else {
+            panic!("expected import")
+        };
+        assert_eq!(args.base_address, Some(0x400000));
+        assert_eq!(args.entry_offset, Some(0x10));
     }
 }
