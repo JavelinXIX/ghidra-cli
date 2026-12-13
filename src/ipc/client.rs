@@ -494,6 +494,36 @@ impl BridgeClient {
         with_params: bool,
         max_payload_mb: Option<u32>,
     ) -> Result<serde_json::Value> {
+        self.request_decompile(address, with_vars, with_params, max_payload_mb, 0)
+    }
+
+    /// Request a bounded first page, rejecting older bridges that ignore the limit.
+    pub fn decompile_paged(
+        &self,
+        address: String,
+        with_vars: bool,
+        with_params: bool,
+        max_payload_mb: Option<u32>,
+        page_bytes: Option<u32>,
+    ) -> Result<serde_json::Value> {
+        let Some(size) = page_bytes else {
+            return self.decompile(address, with_vars, with_params, max_payload_mb);
+        };
+        let page = self.request_decompile(address, with_vars, with_params, max_payload_mb, size)?;
+        if page.get("result_id").is_none() {
+            anyhow::bail!("Missing result ID. Restart the bridge after upgrading ghidra-cli.");
+        }
+        Ok(page)
+    }
+
+    fn request_decompile(
+        &self,
+        address: String,
+        with_vars: bool,
+        with_params: bool,
+        max_payload_mb: Option<u32>,
+        page_bytes: u32,
+    ) -> Result<serde_json::Value> {
         self.send_command_with_timeout(
             "decompile",
             Some(json!({
@@ -502,6 +532,7 @@ impl BridgeClient {
                 "with_params": with_params,
                 "timeout_secs": decompile_timeout_secs(),
                 "max_payload_mb": decompile_max_payload_mb(max_payload_mb),
+                "page_bytes": page_bytes,
             })),
             long_op_timeout(),
         )

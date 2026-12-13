@@ -128,6 +128,8 @@ fn requires_bridge(command: &Commands) -> bool {
         Commands::Import(_)
             | Commands::Analyze(_)
             | Commands::Query(_)
+            | Commands::ReadResult(_)
+            | Commands::DataAt(_)
             | Commands::Decompile(_)
             | Commands::Function(_)
             | Commands::Strings(_)
@@ -159,6 +161,8 @@ fn extract_project_from_command(command: &Commands) -> Option<String> {
         Commands::Analyze(args) => args.project.clone(),
         Commands::Query(args) => args.project.clone(),
         Commands::Summary(args) => args.options.project.clone(),
+        Commands::ReadResult(args) => args.options.project.clone(),
+        Commands::DataAt(args) => args.options.project.clone(),
         Commands::Decompile(args) => args.options.project.clone(),
         Commands::Function(cmd) => match cmd {
             cli::FunctionCommands::List(args) => args.options.project.clone(),
@@ -173,6 +177,7 @@ fn extract_project_from_command(command: &Commands) -> Option<String> {
             cli::FunctionCommands::SetSignature(args) => args.project.clone(),
             cli::FunctionCommands::SetReturnType(args) => args.project.clone(),
             cli::FunctionCommands::SetCallingConvention(args) => args.project.clone(),
+            cli::FunctionCommands::RenameVar(args) => args.project.clone(),
             cli::FunctionCommands::SetVarType(args) => args.project.clone(),
         },
         Commands::Strings(cmd) => match cmd {
@@ -284,6 +289,8 @@ fn extract_program_from_command(command: &Commands) -> Option<String> {
         Commands::Analyze(args) => args.program.clone(),
         Commands::Query(args) => args.program.clone(),
         Commands::Summary(args) => args.options.program.clone(),
+        Commands::ReadResult(args) => args.options.program.clone(),
+        Commands::DataAt(args) => args.options.program.clone(),
         Commands::Decompile(args) => args.options.program.clone(),
         Commands::Function(cmd) => match cmd {
             cli::FunctionCommands::List(args) => args.options.program.clone(),
@@ -298,6 +305,7 @@ fn extract_program_from_command(command: &Commands) -> Option<String> {
             cli::FunctionCommands::SetSignature(args) => args.program.clone(),
             cli::FunctionCommands::SetReturnType(args) => args.program.clone(),
             cli::FunctionCommands::SetCallingConvention(args) => args.program.clone(),
+            cli::FunctionCommands::RenameVar(args) => args.program.clone(),
             cli::FunctionCommands::SetVarType(args) => args.program.clone(),
         },
         Commands::Strings(cmd) => match cmd {
@@ -413,6 +421,8 @@ fn extract_query_options(command: &Commands) -> Option<QueryOptions> {
             json: args.json,
         }),
         Commands::Summary(args) => Some(args.options.clone()),
+        Commands::ReadResult(args) => Some(args.options.clone()),
+        Commands::DataAt(args) => Some(args.options.clone()),
         Commands::Decompile(args) => Some(args.options.clone()),
         Commands::Disasm(args) => Some(args.options.clone()),
         Commands::Stats(args) => Some(args.options.clone()),
@@ -524,6 +534,33 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!("Binary not found: {}", args.binary);
             }
 
+            let raw = if let (Some(lang), Some(base)) = (&args.raw_language, args.base_address) {
+                if project_exists(&project_path)
+                    || project_has_program_data(&project_path)
+                    || bridge::is_bridge_running(&project_path).is_some()
+                {
+                    anyhow::bail!("Raw imports require a new project");
+                }
+                if !lang.contains(':')
+                    || !lang.starts_with(char::is_alphanumeric)
+                    || !lang
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
+                {
+                    anyhow::bail!("Invalid Ghidra language ID");
+                }
+                let len = binary_path.metadata()?.len();
+                if len == 0
+                    || base.checked_add(len - 1).is_none()
+                    || args.entry_offset.is_some_and(|offset| offset >= len)
+                {
+                    anyhow::bail!("Raw input, base address or entry offset out of range");
+                }
+                Some((lang.as_str(), base, args.entry_offset))
+            } else {
+                None
+            };
+
             // Acquire a bridge connection and the imported program's name. Three
             // hang-proof cases (see docs/plans/prescript-fix.md §3.3):
             //   1. Bridge already running    -> TCP import into the live project.
@@ -583,8 +620,16 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                     // whose program persistence depended on HeadlessAnalyzer's
                     // post-script teardown commit — a commit `stop` could kill
                     // mid-write (the macOS "program file(s) not found" failures).
-                    let name =
-                        bridge::import_oneshot(&project_path, &binary_path, &ghidra_install_dir)?;
+                    let name = if raw.is_none() {
+                        bridge::import_oneshot(&project_path, &binary_path, &ghidra_install_dir)?
+                    } else {
+                        bridge::import_with_profile(
+                            &project_path,
+                            &binary_path,
+                            &ghidra_install_dir,
+                            raw,
+                        )?
+                    };
                     if !cli.quiet {
                         eprintln!("Starting Ghidra bridge...");
                     }
@@ -1011,11 +1056,21 @@ fn execute_via_bridge(
             "memory" => client.memory_map(),
             other => anyhow::bail!("Query type '{}' not supported", other),
         },
-        Commands::Decompile(args) => client.decompile(
+        Commands::DataAt(args) => {
+            client.send_command("data_at", Some(json!({"address":args.address})))
+        }
+        Commands::ReadResult(args) => client.send_command(
+            "read_result",
+            Some(json!({
+                "result_id":args.result_id, "start":args.start, "page_bytes":args.page_bytes,
+            })),
+        ),
+        Commands::Decompile(args) => client.decompile_paged(
             args.resolved_target().to_string(),
             args.with_vars,
             args.with_params,
             args.max_payload_mb,
+            args.page_bytes,
         ),
         Commands::Function(cmd) => {
             use cli::FunctionCommands;
@@ -1031,11 +1086,12 @@ fn execute_via_bridge(
                     );
                     client.list_functions(lim, filt, &args.tags, args.untagged)
                 }
-                FunctionCommands::Decompile(args) => client.decompile(
+                FunctionCommands::Decompile(args) => client.decompile_paged(
                     args.resolved_target().to_string(),
                     args.with_vars,
                     args.with_params,
                     args.max_payload_mb,
+                    args.page_bytes,
                 ),
                 FunctionCommands::Get(args) => client.send_command(
                     "get_function",
@@ -1099,6 +1155,10 @@ fn execute_via_bridge(
                         "target": args.resolved_target(),
                         "convention": args.convention,
                     })),
+                ),
+                FunctionCommands::RenameVar(args) => client.send_command(
+                    "rename_var",
+                    Some(json!({"function":args.function, "var_name":args.var_name, "new_name":args.new_name})),
                 ),
                 FunctionCommands::SetVarType(args) => client.send_command(
                     "set_var_type",
